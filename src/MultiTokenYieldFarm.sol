@@ -13,6 +13,7 @@ import "./YieldFarmToken.sol";
  * @title MultiTokenYieldFarm
  * @dev Yield farming contract with bonus mechanics and multiple reward tokens
  */
+ // @audit-finding: one can't collect his earnings without being forced to deposit or withdraw his staked tokens
 contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
     
@@ -20,7 +21,7 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
         IERC20 stakingToken;           // LP token to stake
         uint256 allocPoint;            // Allocation points for this pool
         uint256 lastRewardBlock;       // Last block number where rewards were distributed
-        uint256 accRewardPerShare;     // Accumulated reward per share
+        uint256 accRewardPerShare;     // Accumulated reward per share since time t0
         uint256 depositFee;            // Deposit fee in basis points (100 = 1%)
         uint256 withdrawFee;           // Withdrawal fee in basis points
         uint256 minStakeTime;          // Minimum staking time to avoid early withdrawal penalty
@@ -101,6 +102,7 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
         }
         
         uint256 lastRewardBlock = block.number > startBlock ? block.number : startBlock;
+        // @continue-here: on this line, what does totalAllocPoint represent?
         totalAllocPoint += _allocPoint;
         
         poolInfo[poolLength] = PoolInfo({
@@ -148,6 +150,13 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
             return;
         }
         
+        /**
+          * @audit-finding:
+          * In the add pool method, there are no checks preventing the creation of multiple pools
+          * with the same staking token.
+          * Anytime we call this function, it'll calculate the wrong stakingSupply as it'll take the sum
+          * of the stake value of all such pools
+          */
         uint256 stakingSupply = pool.stakingToken.balanceOf(address(this));
         if (stakingSupply == 0) {
             pool.lastRewardBlock = block.number;
@@ -158,9 +167,12 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
         uint256 reward = (multiplier * rewardPerBlock * pool.allocPoint) / totalAllocPoint;
         
         // Mint rewards
+        // @audit-finding: this mints 110% of rewards in aggregate to the user and fee collector instead of 100%
         rewardToken.mint(address(this), reward);
         rewardToken.mint(feeCollector, reward / 10); // 10% dev fee
         
+        // @continue-here: check where we consume this value if it is scaled down accordingly?
+        // shouldn't this be `stakingToken.decimals()` instead of `1e12`?
         pool.accRewardPerShare += (reward * 1e12) / stakingSupply;
         pool.lastRewardBlock = block.number;
         
@@ -198,7 +210,16 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
         // Calculate and send pending rewards
         if (user.amount > 0) {
             uint256 pending = ((user.amount * pool.accRewardPerShare) / 1e12) - user.rewardDebt;
+            /**
+              * @audit-finding: the multiplier calculation determines the multiplier from 
+              * when last a deposit occured instead of when the user made this deposit.
+              * Meaning if a user deposits every week for 9 months, he will never  get the 
+              * 200x multiplier bonus nor the 150x
+              */
             uint256 timeMultiplier = getTimeMultiplier(user.lastDepositTime);
+            // @audit-finding: if timeMultiplier is month or week, there will always be a round down
+            // For week, for no round down, pending should be multiple of 4 ( say 8)
+            // For month, for no round down, pending should be multiple oif 2 ( say 10 )
             pending = (pending * timeMultiplier) / 100;
             
             if (pending > 0) {
@@ -206,7 +227,12 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
                 
                 // Pay referral commission
                 if (user.referrer != address(0)) {
+                  // @audit-finding: this will end up disbursing 110% of the pending rewards instead of 100%.
+                  // We should deduct the 10% from the rewards sent to the msg.sender.
                     uint256 commission = (pending * referralCommission) / 10000;
+                    // @audit-finding: Referrer earns rewards on deposits he wasn't the referer of
+                    // On monday I deposit without a referrer
+                    // On thursday I deposit with a referrer and this guy will earn commissions on the deposits done on monday. Which is not right
                     safeRewardTransfer(user.referrer, commission);
                     userInfo[_pid][user.referrer].referralRewards += commission;
                     emit ReferralCommissionPaid(msg.sender, user.referrer, commission);
@@ -270,6 +296,8 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
             // Pay referral commission
             if (user.referrer != address(0)) {
                 uint256 commission = (pending * referralCommission) / 10000;
+                // @audit-finding: 110% issue
+                // @audit-finding: collect commission only on deposit not deposit and withdrawal
                 safeRewardTransfer(user.referrer, commission);
                 userInfo[_pid][user.referrer].referralRewards += commission;
                 emit ReferralCommissionPaid(msg.sender, user.referrer, commission);
@@ -314,6 +342,7 @@ contract MultiTokenYieldFarm is Ownable(msg.sender), ReentrancyGuard, Pausable {
     }
     
     // Emergency withdraw without caring about rewards
+    // @audit-finding: referral is not compensated in the case of an emergency withdrawal same for my rewards earned
     function emergencyWithdraw(uint256 _pid) external nonReentrant {
         require(_pid < poolLength, "Invalid pool ID");
         
