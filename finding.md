@@ -22,3 +22,6 @@
 
 1. My rewards should be proportional to the amount staked and the duration staked. Not more, not less.
 2. If there are fees, user's withdrawing should pay the fees.
+3. can I deposit without a balance change?
+4. can I withdraw that which I didn't deposit?
+5. can I withdraw without a balance change?
